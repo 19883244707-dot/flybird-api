@@ -55,7 +55,8 @@ const PROXY_KEYS = {
   typhoonView: 'https://typhoon.nmc.cn/weatherservice/typhoon/jsons/view_',
   archive: 'https://archive-api.open-meteo.com/v1/archive',
   ensemble: 'https://ensemble-api.open-meteo.com/v1/ensemble',
-  radarMeta: 'https://api.rainviewer.com/public/weather-maps.json'
+  radarMeta: 'https://api.rainviewer.com/public/weather-maps.json',
+  marine: 'https://marine-api.open-meteo.com/v1/marine'
 };
 const TILE_BASE = 'https://tilecache.rainviewer.com';
 const API_BASE = 'https://developer.toutiao.com';
