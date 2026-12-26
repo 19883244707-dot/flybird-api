@@ -13,12 +13,18 @@ const https = require('https');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const net = require('net');
 
 const APPID = process.env.APPID || '';
 const SECRET = process.env.SECRET || '';
 const TMPL_ID = process.env.TMPL_ID || '';
 const PUSH_KEY = process.env.PUSH_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || '/tmp/flybird-data';
+// 抖音云 Redis 组件（开通后由环境变量注入；未配置时自动退回本地文件存储）
+const REDIS_HOST = process.env.REDIS_HOST || '';
+const REDIS_PORT = Number(process.env.REDIS_PORT || 6379);
+const REDIS_PASS = process.env.REDIS_PASS || '';
+const REDIS_DB = Number(process.env.REDIS_DB || 0);
 const PUSH_HOUR = Number(process.env.PUSH_HOUR || 7);
 const PORT = Number(process.env.PORT || 8000);
 
@@ -63,17 +69,127 @@ async function getJson(url, opts) {
   try { return JSON.parse(r.body); } catch (e) { throw new Error('bad upstream json: ' + r.body.slice(0, 80)); }
 }
 
-// ---------- 存储（简单 JSON 文件 + 串行写） ----------
-function readList(name) {
+// 取二进制（语音合成 mp3 等），不按文本拼接
+function fetchBin(url, timeout) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(url, {
+      method: 'GET',
+      headers: {
+        'user-agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+        'accept': '*/*'
+      },
+      timeout: timeout || 12000
+    }, (r) => {
+      const chunks = [];
+      let size = 0;
+      r.on('data', (c) => {
+        size += c.length;
+        if (size > 1024 * 1024) { req.destroy(new Error('upstream too large')); return; }
+        chunks.push(c);
+      });
+      r.on('end', () => resolve({ status: r.statusCode, body: Buffer.concat(chunks), headers: r.headers }));
+    });
+    req.on('timeout', () => req.destroy(new Error('upstream timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// ---------- 存储：抖音云 Redis（长期持久）+ 本地文件（兜底/缓存） ----------
+// 零依赖实现的极简 RESP 客户端，只用 GET / SET / DEL / AUTH / SELECT / PING
+function redisCmd(args, timeout) {
+  return new Promise((resolve, reject) => {
+    if (!REDIS_HOST) return reject(new Error('redis not configured'));
+    const sock = net.connect(REDIS_PORT, REDIS_HOST);
+    const chunks = [];
+    let done = false;
+    const fin = () => { if (!done) { done = true; sock.destroy(); } };
+    sock.setTimeout(timeout || 4000);
+    sock.on('timeout', () => { fin(); reject(new Error('redis timeout')); });
+    sock.on('error', (e) => { fin(); reject(e); });
+    sock.on('data', (c) => {
+      chunks.push(c);
+      const buf = Buffer.concat(chunks);
+      const parsed = parseResp(buf.toString('utf8'));
+      if (parsed.status === 'ok' || parsed.status === 'err') {
+        fin();
+        if (parsed.status === 'err') reject(new Error(parsed.value));
+        else resolve(parsed.value);
+      }
+    });
+    sock.on('connect', () => {
+      const cmds = [];
+      if (REDIS_PASS) cmds.push(['AUTH', REDIS_PASS]);
+      if (REDIS_DB) cmds.push(['SELECT', String(REDIS_DB)]);
+      cmds.push(args);
+      sock.write(cmds.map(respEncode).join(''));
+    });
+  });
+}
+function respEncode(arr) {
+  let out = '*' + arr.length + '\r\n';
+  for (const a of arr) out += '$' + Buffer.byteLength(String(a)) + '\r\n' + String(a) + '\r\n';
+  return out;
+}
+function parseResp(text) {
+  if (!text) return { status: 'pending' };
+  const t = text[0];
+  const nl = text.indexOf('\r\n');
+  if (nl < 0) return { status: 'pending' };
+  if (t === '+' || t === ':') return { status: 'ok', value: text.slice(1, nl) };
+  if (t === '-') return { status: 'err', value: text.slice(1, nl) };
+  if (t === '$') {
+    const len = Number(text.slice(1, nl));
+    if (len === -1) return { status: 'ok', value: null };
+    const start = nl + 2;
+    if (text.length < start + len + 2) return { status: 'pending' };
+    return { status: 'ok', value: text.slice(start, start + len) };
+  }
+  return { status: 'pending' };
+}
+
+async function redisGet(key) {
+  if (!REDIS_HOST) return null;
+  try {
+    const v = await redisCmd(['GET', key]);
+    return v == null ? null : v;
+  } catch (e) {
+    console.log('[flybird] redis get failed: ' + e.message);
+    return null;
+  }
+}
+async function redisSet(key, val) {
+  if (!REDIS_HOST) return false;
+  try {
+    await redisCmd(['SET', key, val]);
+    return true;
+  } catch (e) {
+    console.log('[flybird] redis set failed: ' + e.message);
+    return false;
+  }
+}
+
+async function readList(name) {
+  const remote = await redisGet('flybird:' + name);
+  if (remote != null) {
+    try { return JSON.parse(remote) || []; } catch (e) {}
+  }
   const f = path.join(DATA_DIR, name);
   if (!fs.existsSync(f)) return [];
-  try { return JSON.parse(fs.readFileSync(f, 'utf8')) || []; } catch (e) { return []; }
+  let local = [];
+  try { local = JSON.parse(fs.readFileSync(f, 'utf8')) || []; } catch (e) { local = []; }
+  // 云端为空但本地有数据时回填云端（重启/首次接 Redis 不丢名单）
+  if (local.length) await redisSet('flybird:' + name, JSON.stringify(local));
+  return local;
 }
-function writeList(name, list) {
-  const f = path.join(DATA_DIR, name);
-  const tmp = f + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(list));
-  fs.renameSync(tmp, f);
+async function writeList(name, list) {
+  const body = JSON.stringify(list);
+  await redisSet('flybird:' + name, body);
+  try {
+    const f = path.join(DATA_DIR, name);
+    fs.writeFileSync(f + '.tmp', body);
+    fs.renameSync(f + '.tmp', f);
+  } catch (e) {}
 }
 
 // ---------- access_token 缓存 ----------
@@ -130,6 +246,24 @@ async function handleProxy(req, res, q) {
   return json(res, 200, d);
 }
 
+async function handleTts(req, res, q) {
+  const text = (q.get('text') || '').slice(0, 200);
+  const spd = q.get('spd') || '5';
+  if (!text) return json(res, 400, { ok: false, error: 'missing text' });
+  const url = 'https://fanyi.baidu.com/gettts?lan=zh&spd=' + encodeURIComponent(spd) +
+    '&source=web&text=' + encodeURIComponent(text);
+  try {
+    const r = await fetchBin(url);
+    const ct = (r.headers && r.headers['content-type']) || '';
+    if (r.status !== 200 || !r.body || !r.body.length || ct.indexOf('audio') < 0) {
+      return json(res, 502, { ok: false, error: 'tts upstream failed', status: r.status, ct: ct.slice(0, 40) });
+    }
+    return json(res, 200, { ok: true, mime: 'audio/mpeg', audio: r.body.toString('base64') });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: String(e.message || e) });
+  }
+}
+
 async function handleSubscribe(req, res, body) {
   const { code, tmpl, city, nick } = body || {};
   if (!code || !tmpl) return json(res, 400, { ok: false, error: 'missing code/tmpl' });
@@ -138,7 +272,7 @@ async function handleSubscribe(req, res, body) {
   if (!openid) return json(res, 400, { ok: false, error: 'code2session failed', detail: s });
   // city 允许两种形态：字符串（城市名）或对象 { name, lat, lon }
   const c = city && typeof city === 'object' ? city : { name: String(city || '') };
-  const list = readList('subscribers.json');
+  const list = await readList('subscribers.json');
   const now = Math.floor(Date.now() / 1000);
   const rec = list.find((x) => x.openid === openid && x.tmpl === tmpl);
   if (rec) {
@@ -153,7 +287,7 @@ async function handleSubscribe(req, res, body) {
       t: now, lastPush: 0
     });
   }
-  writeList('subscribers.json', list);
+  await writeList('subscribers.json', list);
   return json(res, 200, { ok: true, count: list.length });
 }
 
@@ -175,9 +309,9 @@ async function handlePhone(req, res, body) {
   const phone = data.phoneNumber || data.purePhoneNumber || '';
   if (!phone) return json(res, 400, { ok: false, error: 'no phone in payload' });
   const mask = phone.slice(0, 3) + '****' + phone.slice(-4);
-  const list = readList('phones.json');
+  const list = await readList('phones.json');
   if (!list.find((x) => x.mask === mask)) list.push({ mask, t: Math.floor(Date.now() / 1000) });
-  writeList('phones.json', list);
+  await writeList('phones.json', list);
   return json(res, 200, { ok: true, phone: mask });
 }
 
@@ -191,7 +325,7 @@ function weatherText(code) {
 async function handlePush(req, res, q) {
   const key = q.get('key') || (req.headers['x-push-key'] || '');
   if (PUSH_KEY && key !== PUSH_KEY) return json(res, 403, { ok: false, error: 'forbidden' });
-  const all = readList('subscribers.json');
+  const all = await readList('subscribers.json');
   if (!all.length) return json(res, 200, { ok: true, sent: 0, note: 'no subscribers' });
   const tk = await accessToken();
   let sent = 0, failed = 0;
@@ -231,7 +365,7 @@ async function handlePush(req, res, q) {
       failed++; results.push({ openid: s.openid, err: e.message });
     }
   }
-  writeList('subscribers.json', all);
+  await writeList('subscribers.json', all);
   return json(res, 200, { ok: true, sent, failed, results: results.slice(0, 5) });
 }
 
@@ -250,9 +384,10 @@ const server = http.createServer(async (req, res) => {
   try { obj = body ? JSON.parse(body) : {}; } catch (e) { obj = {}; }
 
   try {
-    if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID });
+    if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID, secret: !!SECRET, storage: REDIS_HOST ? 'redis' : 'file' });
     if (u.pathname === '/weather') return await handleProxy(req, res, q);
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
+    if (u.pathname === '/tts') return await handleTts(req, res, q);
     if (u.pathname === '/phone' && req.method === 'POST') return await handlePhone(req, res, obj);
     if (u.pathname === '/push') return await handlePush(req, res, q);
     return json(res, 404, { ok: false, error: 'not found' });
