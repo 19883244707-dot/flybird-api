@@ -554,16 +554,28 @@ async function handleSubscribe(req, res, body) {
   const list = await readList('subscribers.json');
   const now = Math.floor(Date.now() / 1000);
   const rec = list.find((x) => x.openid === openid && x.tmpl === tmpl);
+  let prov = '', cnty = '';
+  if (c.lat != null && c.lon != null) {
+    try {
+      const g = await getJson(PROXY_KEYS.reverse + '?latitude=' + c.lat + '&longitude=' + c.lon +
+        '&localityLanguage=zh');
+      prov = (g && (g.principalSubdivision || g.principalSubdivisionCode)) || '';
+      cnty = (g && (g.locality || g.city)) || '';
+      if (!c.name && g && g.city) c.name = g.city;
+    } catch (e) {}
+  }
   if (rec) {
     if (c.name) rec.city = c.name;
     if (c.lat != null && c.lon != null) { rec.lat = c.lat; rec.lon = c.lon; }
+    if (prov) rec.prov = prov;
+    if (cnty) rec.cnty = cnty;
     if (nick) rec.nick = nick;
     rec.t = now;
   } else {
     list.push({
       openid, tmpl, city: c.name || '', nick: nick || '',
       lat: c.lat != null ? c.lat : null, lon: c.lon != null ? c.lon : null,
-      t: now, lastPush: 0
+      prov, cnty, t: now, lastPush: 0
     });
   }
   await writeList('subscribers.json', list);
@@ -601,32 +613,85 @@ function weatherText(code) {
   return m[code] || '多云';
 }
 
+// ---------- 预警订阅：只在橙色及以上预警时推一条 ----------
+let alarmCache = { t: 0, list: [] };
+async function alarmList() {
+  if (Date.now() - alarmCache.t < 5 * 60 * 1000 && alarmCache.list.length) return alarmCache.list;
+  try {
+    const r = await getJson(PROXY_KEYS.alarm + '?pageNo=1&pageSize=200');
+    let j = r;
+    if (typeof j === 'string') { try { j = JSON.parse(j); } catch (e) { j = null; } }
+    let list = (j && j.data && j.data.page && j.data.page.list) || (j && j.data && j.data.list) || (j && j.list) || [];
+    if (!Array.isArray(list)) list = [];
+    alarmCache = { t: Date.now(), list };
+  } catch (e) {
+    console.log('[flybird] alarm fetch failed: ' + e.message);
+  }
+  return alarmCache.list;
+}
+
+function matchAlarm(list, names) {
+  const ns = (names || []).filter(Boolean);
+  if (!ns.length) return null;
+  const levels = ['红色', '橙色'];
+  for (let i = 0; i < levels.length; i++) {
+    for (let k = 0; k < list.length; k++) {
+      const it = list[k] || {};
+      const t = String(it.title || '');
+      if (t.indexOf(levels[i]) < 0) continue;
+      for (let n = 0; n < ns.length; n++) {
+        if (t.indexOf(ns[n]) >= 0) return { it, level: levels[i] };
+      }
+    }
+  }
+  return null;
+}
+
+function alarmText(it) {
+  const title = String((it && it.title) || '');
+  const pos = title.indexOf('发布');
+  return pos > 0 ? title.slice(0, pos) : title;
+}
+
 async function handlePush(req, res, q) {
   const key = q.get('key') || (req.headers['x-push-key'] || '');
   if (PUSH_KEY && key !== PUSH_KEY) return json(res, 403, { ok: false, error: 'forbidden' });
   const all = await readList('subscribers.json');
   if (!all.length) return json(res, 200, { ok: true, sent: 0, note: 'no subscribers' });
+  const sample = q.get('sample') === '1';
+  const alerts = sample ? [] : await alarmList();
+  const year = new Date().getFullYear();
   const tk = await accessToken();
-  let sent = 0, failed = 0;
+  let sent = 0, failed = 0, skipped = 0;
   const results = [];
   for (const s of all) {
     try {
-      // 城市坐标未存时按城市名查一次并回填
+      if (s.yr !== year) { s.yr = year; s.cnt = 0; s.ids = []; }
+      s.cnt = s.cnt || 0;
+      s.ids = s.ids || [];
+      const hit = sample ? null : matchAlarm(alerts, [s.city, s.cnty]);
+      if (!sample) {
+        if (!hit) { skipped++; continue; }                       // 无橙/红预警：不发，不耗配额
+        if (s.cnt >= 2) { skipped++; continue; }                  // 一年最多两条
+        const aid = (hit.it && hit.it.alertid) || alarmText(hit.it);
+        if (s.ids.indexOf(aid) >= 0) { skipped++; continue; }      // 同一条预警不重复
+      }
       if ((s.lat == null || s.lon == null) && s.city) {
         try {
           const g = await getJson(GEO + '?name=' + encodeURIComponent(s.city) + '&count=1&language=zh');
-          const hit = g && g.results && g.results[0];
-          if (hit) { s.lat = hit.latitude; s.lon = hit.longitude; }
+          const h = g && g.results && g.results[0];
+          if (h) { s.lat = h.latitude; s.lon = h.longitude; }
         } catch (e) {}
       }
       const w = await getJson(OPEN_METEO + '?latitude=' + (s.lat || 0) + '&longitude=' + (s.lon || 0) +
         '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto');
       const cur = (w && w.current) || {};
       const data = {
-        weather: weatherText(cur.weather_code),
+        weather: hit ? alarmText(hit.it).replace(/^.*?发布/, '') : weatherText(cur.weather_code),
         temp: cur.temperature_2m != null ? Math.round(cur.temperature_2m) + '℃' : '—',
         humid: cur.relative_humidity_2m != null ? Math.round(cur.relative_humidity_2m) + '%' : '—'
       };
+      if (hit && data.weather.length > 20) data.weather = data.weather.slice(0, 20);
       const r = await getJson(API_BASE + '/api/apps/v2/subscribe_notification/developer/v1/notify', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'X-Token': tk },
@@ -638,14 +703,24 @@ async function handlePush(req, res, q) {
           data
         })
       });
-      if (r && (r.err_no === 0 || r.err_no === '0')) { sent++; s.lastPush = Math.floor(Date.now() / 1000); }
-      else { failed++; results.push({ openid: s.openid, err: r && r.err_tips }); }
+      if (r && (r.err_no === 0 || r.err_no === '0')) {
+        sent++;
+        s.lastPush = Math.floor(Date.now() / 1000);
+        if (hit) {
+          s.cnt = s.cnt + 1;
+          s.ids = s.ids.concat([(hit.it && hit.it.alertid) || alarmText(hit.it)]).slice(-10);
+        }
+      } else {
+        failed++;
+        results.push({ openid: s.openid, err: (r && r.err_tips) || (r && r.err_no) });
+      }
     } catch (e) {
-      failed++; results.push({ openid: s.openid, err: e.message });
+      failed++;
+      results.push({ openid: s.openid, err: e.message });
     }
   }
   await writeList('subscribers.json', all);
-  return json(res, 200, { ok: true, sent, failed, results: results.slice(0, 5) });
+  return json(res, 200, { ok: true, sent, failed, skipped, alerts: alerts.length, results: results.slice(0, 5) });
 }
 
 const server = http.createServer(async (req, res) => {
@@ -679,21 +754,15 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log('[flybird] listening on ' + PORT + ', pushHour=' + PUSH_HOUR);
+  console.log('[flybird] listening on ' + PORT + ', alert push every 30min');
 });
 
-// 容器内自带定时器：每小时检查一次，命中 PUSH_HOUR 且当天未推过则推
+// 容器内定时器：每 30 分钟检查一次中央气象台预警，命中订阅城市的橙/红预警才推送
 setInterval(async () => {
-  const now = new Date();
-  if (now.getHours() !== PUSH_HOUR) return;
-  const stamp = now.toISOString().slice(0, 10);
-  const mark = path.join(DATA_DIR, 'push-' + stamp + '.lock');
-  if (fs.existsSync(mark)) return;
-  fs.writeFileSync(mark, String(Date.now()));
   try {
     const r = await fetchText('http://127.0.0.1:' + PORT + '/push?key=' + encodeURIComponent(PUSH_KEY));
-    console.log('[flybird] scheduled push: ' + r.body.slice(0, 120));
+    console.log('[flybird] alert check: ' + (r.body || '').slice(0, 120));
   } catch (e) {
-    console.log('[flybird] scheduled push failed: ' + e.message);
+    console.log('[flybird] alert check failed: ' + e.message);
   }
-}, 3600 * 1000);
+}, 30 * 60 * 1000);
