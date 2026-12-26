@@ -1,6 +1,8 @@
 FROM node:18-alpine
-WORKDIR /app
-COPY package.json server.js ./
+WORKDIR /opt/application
+COPY package.json server.js run.sh ./
+RUN chmod +x /opt/application/run.sh
 ENV DATA_DIR=/tmp/flybird-data
-EXPOSE 8080
-CMD ["node", "server.js"]
+ENV PORT=8000
+EXPOSE 8000
+CMD ["/opt/application/run.sh"]
