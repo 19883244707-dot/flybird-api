@@ -219,13 +219,27 @@ async function code2session(code) {
 }
 
 // ---------- 路由 ----------
-async function handleProxy(req, res, q) {
-  const r = q.get('r');
-  const lat = q.get('latitude');
-  const lon = q.get('longitude');
+function qmap(q, body) {
+  const m = {};
+  if (body && typeof body === 'object' && !Array.isArray(body)) {
+    Object.keys(body).forEach((k) => {
+      const v = body[k];
+      if (v === null || v === undefined) return;
+      m[k] = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    });
+  }
+  q.forEach((v, k) => { m[k] = String(v); });
+  return m;
+}
+
+async function handleProxy(req, res, q, body) {
+  const P = qmap(q, body);
+  const r = P.r;
+  const lat = P.latitude;
+  const lon = P.longitude;
   if (r === 'tts') {
-    const t = encodeURIComponent((q.get('t') || '').slice(0, 160));
-    const spd = q.get('spd') || '5';
+    const t = encodeURIComponent((P.t || '').slice(0, 160));
+    const spd = P.spd || '5';
     const up = await fetchText('https://fanyi.baidu.com/gettts?lan=zh&spd=' + spd + '&source=web&text=' + t);
     res.writeHead(200, { 'content-type': 'audio/mpeg', 'content-length': up.body.length });
     return res.end(Buffer.from(up.body));
@@ -236,19 +250,22 @@ async function handleProxy(req, res, q) {
     return json(res, 200, { ok: false, error: 'WATER_ENDPOINT_NOT_SET', upstream: up.status });
   }
   if (r === 'geo') {
-    const d = await getJson(GEO + '?name=' + encodeURIComponent(q.get('name') || '') + '&count=12');
+    const d = await getJson(GEO + '?name=' + encodeURIComponent(P.name || '') + '&count=12');
     return json(res, 200, d);
   }
+  if (!r) return json(res, 400, { ok: false, error: 'missing r' });
   const base = r === 'air' ? AIR : OPEN_METEO;
+  if (!lat || !lon) return json(res, 400, { ok: false, error: 'missing latitude/longitude' });
   const params = [];
-  q.forEach((v, k) => { if (k !== 'r') params.push(encodeURIComponent(k) + '=' + encodeURIComponent(v)); });
-  const d = await getJson(base + '?' + params.join('&'));
-  return json(res, 200, d);
+  Object.keys(P).forEach((k) => { if (k !== 'r') params.push(encodeURIComponent(k) + '=' + encodeURIComponent(P[k])); });
+  const up = await getJson(base + '?' + params.join('&'));
+  return json(res, 200, up);
 }
 
-async function handleTts(req, res, q) {
-  const text = (q.get('text') || '').slice(0, 200);
-  const spd = q.get('spd') || '5';
+async function handleTts(req, res, q, body) {
+  const P = qmap(q, body);
+  const text = (P.text || '').slice(0, 200);
+  const spd = P.spd || '5';
   if (!text) return json(res, 400, { ok: false, error: 'missing text' });
   const url = 'https://fanyi.baidu.com/gettts?lan=zh&spd=' + encodeURIComponent(spd) +
     '&source=web&text=' + encodeURIComponent(text);
@@ -385,9 +402,9 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID, secret: !!SECRET, storage: REDIS_HOST ? 'redis' : 'file' });
-    if (u.pathname === '/weather') return await handleProxy(req, res, q);
+    if (u.pathname === '/weather') { console.log('[flybird] ' + req.method + ' /weather r=' + (q.get('r') || obj.r || '-')); return await handleProxy(req, res, q, obj); }
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
-    if (u.pathname === '/tts') return await handleTts(req, res, q);
+    if (u.pathname === '/tts') return await handleTts(req, res, q, obj);
     if (u.pathname === '/phone' && req.method === 'POST') return await handlePhone(req, res, obj);
     if (u.pathname === '/push') return await handlePush(req, res, q);
     return json(res, 404, { ok: false, error: 'not found' });
