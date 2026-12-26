@@ -20,7 +20,7 @@ const TMPL_ID = process.env.TMPL_ID || '';
 const PUSH_KEY = process.env.PUSH_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || '/tmp/flybird-data';
 const PUSH_HOUR = Number(process.env.PUSH_HOUR || 7);
-const PORT = Number(process.env.PORT || 8080);
+const PORT = Number(process.env.PORT || 8000);
 
 const OPEN_METEO = 'https://api.open-meteo.com/v1/forecast';
 const AIR = 'https://air-quality-api.open-meteo.com/v1/air-quality';
@@ -136,13 +136,22 @@ async function handleSubscribe(req, res, body) {
   const s = await code2session(code);
   const openid = s.openid || '';
   if (!openid) return json(res, 400, { ok: false, error: 'code2session failed', detail: s });
+  // city 允许两种形态：字符串（城市名）或对象 { name, lat, lon }
+  const c = city && typeof city === 'object' ? city : { name: String(city || '') };
   const list = readList('subscribers.json');
   const now = Math.floor(Date.now() / 1000);
   const rec = list.find((x) => x.openid === openid && x.tmpl === tmpl);
   if (rec) {
-    rec.city = city || rec.city; rec.nick = nick || rec.nick; rec.t = now;
+    if (c.name) rec.city = c.name;
+    if (c.lat != null && c.lon != null) { rec.lat = c.lat; rec.lon = c.lon; }
+    if (nick) rec.nick = nick;
+    rec.t = now;
   } else {
-    list.push({ openid, tmpl, city: city || '', nick: nick || '', t: now, lastPush: 0 });
+    list.push({
+      openid, tmpl, city: c.name || '', nick: nick || '',
+      lat: c.lat != null ? c.lat : null, lon: c.lon != null ? c.lon : null,
+      t: now, lastPush: 0
+    });
   }
   writeList('subscribers.json', list);
   return json(res, 200, { ok: true, count: list.length });
@@ -189,9 +198,16 @@ async function handlePush(req, res, q) {
   const results = [];
   for (const s of all) {
     try {
+      // 城市坐标未存时按城市名查一次并回填
+      if ((s.lat == null || s.lon == null) && s.city) {
+        try {
+          const g = await getJson(GEO + '?name=' + encodeURIComponent(s.city) + '&count=1&language=zh');
+          const hit = g && g.results && g.results[0];
+          if (hit) { s.lat = hit.latitude; s.lon = hit.longitude; }
+        } catch (e) {}
+      }
       const w = await getJson(OPEN_METEO + '?latitude=' + (s.lat || 0) + '&longitude=' + (s.lon || 0) +
         '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto');
-      // 城市坐标未存时按城市名查一次并回填
       const cur = (w && w.current) || {};
       const data = {
         weather: weatherText(cur.weather_code),
