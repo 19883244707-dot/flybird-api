@@ -31,6 +31,9 @@ const PORT = Number(process.env.PORT || 8000);
 const OPEN_METEO = 'https://api.open-meteo.com/v1/forecast';
 const AIR = 'https://air-quality-api.open-meteo.com/v1/air-quality';
 const GEO = 'https://geocoding-api.open-meteo.com/v1/search';
+const NSMC_IR = 'https://img.nsmc.org.cn/CLOUDIMAGE/FY2H/NOM/FY2H_ETV_NOM.jpg';
+const NICT = 'https://himawari8.nict.go.jp/img/D531106/1d/550/';
+const NICT_LATEST = 'https://himawari8.nict.go.jp/img/D531106/latest.json';
 const API_BASE = 'https://developer.toutiao.com';
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -281,6 +284,48 @@ async function handleTts(req, res, q, body) {
   }
 }
 
+
+// 卫星云图：容器内取图并转 base64，规避小程序图片域名白名单限制
+function p2s(n) { return (n < 10 ? '0' : '') + n; }
+
+async function handleSat(req, res, q, body) {
+  const P = qmap(q, body);
+  const k = String(P.k || 'ir');
+  try {
+    if (k === 'list') {
+      const latest = await getJson(NICT_LATEST);
+      const raw = typeof latest === 'string' ? JSON.parse(latest) : latest;
+      const dstr = raw && raw.date;
+      const base = dstr ? new Date(dstr.replace(' ', 'T') + 'Z') : null;
+      if (!base || isNaN(base.getTime())) return json(res, 502, { ok: false, error: 'latest 时间戳解析失败' });
+      const frames = [];
+      for (let i = 5; i >= 0; i--) {
+        const t = new Date(base.getTime() - i * 600000);
+        const f = t.getUTCFullYear() + '/' + p2s(t.getUTCMonth() + 1) + '/' + p2s(t.getUTCDate()) +
+          '/' + p2s(t.getUTCHours()) + p2s(t.getUTCMinutes()) + '00_0_0.png';
+        const hm = p2s((t.getUTCHours() + 8) % 24) + ':' + p2s(t.getUTCMinutes());
+        frames.push({ f: f, hm: hm });
+      }
+      return json(res, 200, { ok: true, frames: frames });
+    }
+    const url = k === 'hw'
+      ? NICT + String(P.f || '')
+      : NSMC_IR;
+    if (k === 'hw' && !/^\d{4}\/\d{2}\/\d{2}\/\d{6}_0_0\.png$/.test(String(P.f || ''))) {
+      return json(res, 400, { ok: false, error: 'bad frame name' });
+    }
+    const r = await fetchBin(url);
+    const ct = (r.headers && r.headers['content-type']) || '';
+    if (r.status !== 200 || !r.body || !r.body.length || ct.indexOf('image') < 0) {
+      return json(res, 502, { ok: false, error: 'sat upstream failed', status: r.status, ct: ct.slice(0, 40) });
+    }
+    if (r.body.length > 700 * 1024) return json(res, 502, { ok: false, error: 'sat too large', size: r.body.length });
+    return json(res, 200, { ok: true, mime: ct.split(';')[0], b64: r.body.toString('base64') });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: String(e && e.message || e) });
+  }
+}
+
 async function handleSubscribe(req, res, body) {
   const { code, tmpl, city, nick } = body || {};
   if (!code || !tmpl) return json(res, 400, { ok: false, error: 'missing code/tmpl' });
@@ -405,6 +450,7 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/weather') { console.log('[flybird] ' + req.method + ' /weather r=' + (q.get('r') || obj.r || '-')); return await handleProxy(req, res, q, obj); }
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
     if (u.pathname === '/tts') return await handleTts(req, res, q, obj);
+    if (u.pathname === '/sat') return await handleSat(req, res, q, obj);
     if (u.pathname === '/phone' && req.method === 'POST') return await handlePhone(req, res, obj);
     if (u.pathname === '/push') return await handlePush(req, res, q);
     return json(res, 404, { ok: false, error: 'not found' });
