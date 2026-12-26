@@ -253,6 +253,161 @@ function qmap(q, body) {
   return m;
 }
 
+
+// ---------- 水利部 · 全国大江大河实时水情（源站字体反爬，服务端解码后下发） ----------
+// 站名字段被上游替换成随机码位（#id_tsotltag... / #FontTag），码位 = 字体 cmap 最小码位 + 2*字符序号，
+// 因此先取该次响应对应的动态字体、解析 cmap 得到基准码位，再用下面的序号表还原汉字。
+const WATER_TABLE = ["0","1","2","3","4","5","6","7","8","9","N","S","T","V","[","】","a","b","C","d","e","g","i","k","一","m","n","o","p","r","S","t","u","V","y","Z","一","丁","七","万","三","上","下","不","且","东","两","中","丰","串","临","丹","主","丽","举","乃","义","乌","乐","乔","九","乡","书","乾","二","云","五","井","交","亥","产","享","京","亭","亮","毫","什","仁","仕","他","付","仙","令","以","仪","任","伊","伍","会","伦","伯","位","佑","何","余","佳","依","侧","侯","保","信","修","倒","偏","儿","元","充","光","克","党","入","全","八","公","六","兰","共","关","兴","养","内","冕","军","农","冯","冰","冲","冶","冷","凉","凌","凤","凯","凰","刀","刁","分","列","刘","利","别","到","前","剑","力","功","加","务","勒","勾","勿","化","北","匡","匣","区","十","干","升","午","半","华","南","博","占","卡","卢","卧","卫","印","危","厂","厅","厉","原","县","双","发","叙","口","古","句","召","台","史","右","叶","号","司","各","合","吉","同","后","吐","向","否","含","吴","告","周","呼","咀","和","咸","哈","响","哨","唐","喀","嘉","嘴","四","回","团","园","固","国","图","土",'',"地","场","坂","坊","坎","坑","坝","坟","坡","坨","坪","型","垦","垭","皖","悍","城","域","埠","基","堂","堡","堤","堰","堵","塔","塘","塞","墓","墙","增","墩","壁","复","夏","外","多","大","天","太","夫","头","夷","夹","夺","奇","奉","奎","奔","女",'',"始","姑","姜","娄","娘","娥","婺","嫩","子","孔","字","孙","孚","孜","孝","孤","宁","宇","安","宏","官","定","宜","宝","宣","宫","家","容","宽","宾","密","寇","富","察","寨","寸","对","寺","寿","射","将","小","少","尔","尖","尚","尤","尼","尾","局","居","屈","屋","屏","屯","山","岐","岑","岔","岗","吞","岚","岢","岩","岭","岱","岳","岷","岸","峄","响","峡","峨","峪","峰","崃","崇","崖","崩","嵊","川","州","巢","左","巫","巴","巷","市","带","常","干","平","广","庄","庆","庇","库","应","底","店","庙","府","庭","庵","康","廖","延","建","开","弋","弓","引1","张","弥","弦","弹","强","归","当","彭","彰","徐","徒","御","循","微","德","徽","志","忠","怀","思","急","总","恒","恩","恭","息","惠","成","戴","房","扎","托","扬","扶","承","把","折","抚","拉","拐","拒","拓","拖","招","拿","捷","排","提","插","樱","支","攸","改","政","敏","散","文","斗","斜","断","斯","新","方","施","旌","旗","无","日","1旧","旬","旺","昆","昌","明","昕","星","春","昭","是","晋","晏","晓","晨","普","景","暨","曲","曹","曼","月","朔","朗","望","朝","木","末","本","札","朱","机","杂","杆","李","杏","村","杖","杜","条","来","杨","杭","松","板","构","林","枝","枣","枪","枫","柏","柞","柱","柳","柴","栋","栏","树","株","样","根","格","栾","桂","桃","桐","桑","桥","梁","梅","梓","梧","梨","棉","棋","棚","棠","森","棵","植","椿","楚","楼","榄","榆","槐","槽","樟","横","软","正","武","段","殿","比","毗比","毛","氏","民","气","水","永","沈","汀","汇","汉","汉","汝","江","池","汤","汨","汪","讷","汲","汶","汾","沁","沂","沅","沈","沙","沟","沣","沥","为","沭","沮","沱","河","油","治","沽","沿","河","泉","泌","泗","泡","波","泥","泰","泸","泺","泽","泾","洋","泊","洛","洞","伊","渊","津","洪","洮","洲","洗","洺","流","淡","沥","浊","济","浏","浑","浔","浙","浣","浦","浪","海","涂","涌","沫","涓","涝","涟","涡","溃","润","涧","涪","淇","淋","肥","淮","淳","清","渊","渔","渚","渠","渡","渤","温","谍","渭","港","游","湄","湍","滑",'',"湖","湘","湟","湫","湾","激","溇","源","溧","溪","溶","索","滁","瀚","漏","滋","滏","滕","混","满","滦","滨","滩","淳","漂","漆","漏","漕","漠","漫","涝","漯","漳","漾","潇","滴","潘","潜","潢","潦","潭","潮","猪","澈","潼","澄","澜","澧","濃","濂","淮","濑","蒙","濮","灌","瀑","瀛","灌","灞","灰","灵","炎","烈","周","然","照","熊","熟","牌","牙","牛","牟","牡","忙","牧","特","犁","状","独","狮","猛","玉","王","玛","环","珠","班","球","理","琳","琴","瑞","瓜","瓦","瓯","瓶","甘","生","甫","田","申","电","甸","界","留","珍","畜","略","番","疆","疏","登","白","百","皂","皇","皋","皖","皮","益","盐","监","盖","盘","盱","直","相","胎","眼","石","矶","码","砌","奢","硕","碌","碚","碧","碾","磊","磨","礼","社","祁","枋","祖","神","祠","福","禹","禾","秀","秀","秉","秦","积","稿","穴","窑","窖","窝","窟","立","站","章","童","端","竹","竿","第","箕","管","簧","米","粤","精","索","紫","綦","红","纱","纳","线","练","细","织","经","绕","绛","统","绥","绵","缸","缺","罕","罗","羊","羌","美","群","翅","耀","老","耆","耒","耙","耿","聂","聊","肃","肖","肠","股","肥","肯","背","胜","胡","胥","胭","脂","脑","腊","腰","腾","臧","自","臻","舞","舟","船","良","色","艾","节","艺","芙","芜","芦","花","苍","苏","苕","若","苦","英","范","茅","苑","茧","茨","茶","茹","荆","草","荒","荔","荡","荣","荥","药","莒","莘","菜","莲",'',"莺","菜","营","落","葛","董","葫","蒋",'',"蒙","蒲","蒸","蒿","蓉","蓝","蓟","蓬","蔚","蔡","蔷","蕲","薇","薛","藉","藕","藤","虎","虞","蚁","蚂","蚌","蛟","蛮","蜀","螂","融","螳","螺","街","衡","衢","衣","袁","裕","裴","褒","襄","襄","西","要","观","觉","角","讨","讷","词","诏","诠","诸","诺","调","谈","谟","谭","谷","豆","象","贝","贡","贵","贺","贾","资","资","赖","赣","赤","报","赵","越","跃","路","蹄","车","载","辉","辛","辰","边","辽","达","迁","过","迈","运","还","远","连","逊","通","遂","道","邑","邛","邢","那","邮","邵","邸","邻","郁","郎","郑","郝",'',"郭","郴","都","鄱","酉","里","重","野","金","釜","鉴",'',"钟","钦","钱","铁","铜","银","铺","锁","锡","锦","镇","长","门","间","闸","闻","闽","间","阁","阅","阜","阡","防","阳","阴","阿","陀","陂","陆","陇","陈","陕","陟","陡","院","陵","陶","隆","隔","雀","雁","雄","雅","集","雍","雨","雷","雾","霍","霓","露","青","靖","静","韩","音","韶","頔","顺","颊","颍","风","飞","饮","饶","首","香","马","驮","驻","驿","骇","高","魏","鱼","鲁","鲜","鲤","鲮","鸡","鸣","鸭","鸽","鹤","鹦","鹭","鹰","鹿","麒","麟","麻","黄","黎","黑","黔","鼓","鼻","齐","龙",'',''];
+const WATER_PAGE = 'http://xxfb.mwr.cn/sq_djdh.html?v=1.0';
+let waterApiPath = { t: 0, path: '' };
+let waterFont = { id: '', base: 0 };
+let waterCache = { t: 0, data: null };
+
+function waterHttp(url, opts) {
+  const o = opts || {};
+  const mod = url.indexOf('https:') === 0 ? https : http;
+  return new Promise((resolve, reject) => {
+    const req = mod.request(url, {
+      method: o.method || 'GET',
+      headers: Object.assign({
+        'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+        'accept': '*/*',
+        'accept-language': 'zh-CN,zh;q=0.9',
+        ...(o.body ? { 'content-length': Buffer.byteLength(o.body) } : {})
+      }, o.headers || {}),
+      timeout: o.timeout || 15000
+    }, (r) => {
+      const chunks = [];
+      let size = 0;
+      r.on('data', (c) => {
+        size += c.length;
+        if (size > 6 * 1024 * 1024) { req.destroy(new Error('upstream too large')); return; }
+        chunks.push(c);
+      });
+      r.on('end', () => resolve({ status: r.statusCode, buf: Buffer.concat(chunks), headers: r.headers }));
+    });
+    req.on('timeout', () => req.destroy(new Error('upstream timeout')));
+    req.on('error', reject);
+    if (o.body) req.write(o.body);
+    req.end();
+  });
+}
+
+// 取 TTF cmap(format 4) 的最小码位
+function cmapMinCode(buf) {
+  try {
+    const numTables = buf.readUInt16BE(4);
+    let cmapOff = 0;
+    for (let i = 0; i < numTables; i++) {
+      const off = 12 + i * 16;
+      if (buf.toString('ascii', off, off + 4) === 'cmap') { cmapOff = buf.readUInt32BE(off + 8); break; }
+    }
+    if (!cmapOff) return 0;
+    const n = buf.readUInt16BE(cmapOff + 2);
+    let min = 0;
+    for (let i = 0; i < n; i++) {
+      const subOff = cmapOff + buf.readUInt32BE(cmapOff + 4 + i * 8 + 4);
+      if (buf.readUInt16BE(subOff) !== 4) continue;
+      const segX2 = buf.readUInt16BE(subOff + 6);
+      const ends = subOff + 14;
+      const starts = ends + segX2 + 2;
+      for (let s = 0; s < segX2 / 2; s++) {
+        const st = buf.readUInt16BE(starts + s * 2);
+        const en = buf.readUInt16BE(ends + s * 2);
+        if (!st || st === 0xFFFF || en < st) continue;
+        if (!min || st < min) min = st;
+      }
+    }
+    return min;
+  } catch (e) {
+    return 0;
+  }
+}
+
+function waterText(v, base) {
+  if (v === null || v === undefined) return '';
+  if (typeof v === 'number') return String(v);
+  const s = String(v);
+  const m = s.match(/otltag([\s\S]*?)#FontTag/);
+  if (!m) return s.trim();
+  let out = '';
+  for (const ch of m[1]) {
+    const cp = ch.codePointAt(0);
+    if (cp < 0x3000) { out += ch; continue; }
+    const idx = Math.round((cp - base) / 2);
+    const c = WATER_TABLE[idx];
+    out += c ? c : '·';
+  }
+  return out.trim();
+}
+
+async function waterData() {
+  const now = Date.now();
+  if (waterCache.data && now - waterCache.t < 300000) return waterCache.data;
+  try {
+    if (!waterApiPath.path || now - waterApiPath.t > 1800000) {
+      const p = await waterHttp(WATER_PAGE, { timeout: 12000 });
+      const html = p.buf.toString('utf8');
+      const m = html.match(/url:\s*"([^"]+)"/);
+      if (!m) throw new Error('water endpoint not found');
+      waterApiPath = { t: now, path: m[1] };
+    }
+    const r = await waterHttp('http://xxfb.mwr.cn' + waterApiPath.path, {
+      method: 'POST',
+      body: 'null',
+      headers: { 'content-type': 'application/json', 'referer': 'http://xxfb.mwr.cn/sq_djdh.html', 'origin': 'http://xxfb.mwr.cn' }
+    });
+    if (r.status !== 200) throw new Error('water upstream ' + r.status);
+    const text = r.buf.toString('utf8');
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch (e) { parsed = null; }
+    if (!parsed || !parsed.result || !parsed.result.length) throw new Error('water payload invalid');
+    const list = parsed.result;
+    const fm = text.match(/#([A-Za-z0-9_]+?)otltag/);
+    if (!fm) throw new Error('water font id missing');
+    if (waterFont.id !== fm[1]) {
+      const f = await waterHttp('http://xxfb.mwr.cn/ttf/' + fm[1] + '.ttf', { timeout: 15000 });
+      if (f.status !== 200) throw new Error('water font ' + f.status);
+      const base = cmapMinCode(f.buf);
+      if (!base) throw new Error('water font cmap invalid');
+      waterFont = { id: fm[1], base: base };
+    }
+    const base = waterFont.base;
+    const rows = [];
+    let updated = '';
+    let unknown = 0;
+    for (let i = 0; i < list.length; i++) {
+      const it = list[i];
+      const p = waterText(it.addvnm, base);
+      const b = waterText(it.bsnm, base);
+      const rv = waterText(it.rvnm, base);
+      const st = waterText(it.stnm, base);
+      const z = waterText(it.z, base);
+      if (!updated && it.tm) updated = String(it.tm).slice(5, 16);
+      if (!st || !z || (p + b + rv + st + z).indexOf('·') >= 0) { unknown++; continue; }
+      rows.push({
+        p: p, b: b, r: rv, s: st, z: z,
+        imp: waterText(it.importantSection, base) === '是',
+        t: String(it.tm || '').slice(5, 16)
+      });
+    }
+    const imp = rows.filter((x) => x.imp);
+    const data = {
+      ok: true,
+      updated: updated,
+      total: list.length,
+      decoded: rows.length,
+      impCount: imp.length,
+      rows: imp.slice(0, 300),
+      source: '水利部 · 全国水雨情信息网'
+    };
+    waterCache = { t: now, data: data };
+    return data;
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
+}
+
 async function handleProxy(req, res, q, body) {
   const P = qmap(q, body);
   const r = P.r;
@@ -266,9 +421,8 @@ async function handleProxy(req, res, q, body) {
     return res.end(Buffer.from(up.body));
   }
   if (r === 'water') {
-    // 水利部汛情：源站 http 明文无 CORS，只能服务端转发
-    const up = await fetchText('http://www.mwr.gov.cn/'); // 占位：真实接口地址见 README，需要你补上站点路径
-    return json(res, 200, { ok: false, error: 'WATER_ENDPOINT_NOT_SET', upstream: up.status });
+    const d = await waterData();
+    return json(res, d && d.ok ? 200 : 502, d);
   }
   if (r === 'geo') {
     const d = await getJson(GEO + '?name=' + encodeURIComponent(P.name || '') + '&count=12');
@@ -349,7 +503,10 @@ async function handleSat(req, res, q, body) {
 async function handleData(req, res, q, body) {
   const P = qmap(q, body);
   const k = String(P.k || '');
-  if (k === 'water') return json(res, 200, { ok: false, error: 'WATER_ENDPOINT_NOT_SET' });
+  if (k === 'water') {
+    const d = await waterData();
+    return json(res, d && d.ok ? 200 : 502, d);
+  }
   const base = PROXY_KEYS[k];
   if (!base) return json(res, 400, { ok: false, error: 'unknown key ' + k });
   const params = [];
