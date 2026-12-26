@@ -34,6 +34,21 @@ const GEO = 'https://geocoding-api.open-meteo.com/v1/search';
 const NSMC_IR = 'https://img.nsmc.org.cn/CLOUDIMAGE/FY2H/NOM/FY2H_ETV_NOM.jpg';
 const NICT = 'https://himawari8.nict.go.jp/img/D531106/1d/550/';
 const NICT_LATEST = 'https://himawari8.nict.go.jp/img/D531106/latest.json';
+// 统一数据代理白名单：小程序所有数据请求都经此转发，客户端不再直连任何第三方
+const PROXY_KEYS = {
+  forecast: OPEN_METEO,
+  air: AIR,
+  geo: GEO,
+  reverse: 'https://api.bigdatacloud.net/data/reverse-geocode-client',
+  quake: 'https://api.wolfx.jp/cenc_eqlist.json',
+  alarm: 'https://www.nmc.cn/rest/findAlarm',
+  typhoonList: 'https://typhoon.nmc.cn/weatherservice/typhoon/jsons/list_default',
+  typhoonView: 'https://typhoon.nmc.cn/weatherservice/typhoon/jsons/view_',
+  archive: 'https://archive-api.open-meteo.com/v1/archive',
+  ensemble: 'https://ensemble-api.open-meteo.com/v1/ensemble',
+  radarMeta: 'https://api.rainviewer.com/public/weather-maps.json'
+};
+const TILE_BASE = 'https://tilecache.rainviewer.com';
 const API_BASE = 'https://developer.toutiao.com';
 
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -53,7 +68,10 @@ function fetchText(url, opts) {
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
       method: o.method || 'GET',
-      headers: o.headers || {},
+      headers: Object.assign({
+        'user-agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
+        'accept': '*/*'
+      }, o.headers || {}),
       timeout: 12000
     }, (r) => {
       let data = '';
@@ -326,6 +344,48 @@ async function handleSat(req, res, q, body) {
   }
 }
 
+
+// 统一数据代理：小程序端所有第三方数据都从这里取，避免直连与域名白名单问题
+async function handleData(req, res, q, body) {
+  const P = qmap(q, body);
+  const k = String(P.k || '');
+  if (k === 'water') return json(res, 200, { ok: false, error: 'WATER_ENDPOINT_NOT_SET' });
+  const base = PROXY_KEYS[k];
+  if (!base) return json(res, 400, { ok: false, error: 'unknown key ' + k });
+  const params = [];
+  Object.keys(P).forEach((key) => { if (key !== 'k' && key !== 'id') params.push(encodeURIComponent(key) + '=' + encodeURIComponent(P[key])); });
+  let url = base;
+  if (k === 'typhoonView') url = base + encodeURIComponent(String(P.id || ''));
+  if (params.length) url += (url.indexOf('?') >= 0 ? '&' : '?') + params.join('&');
+  try {
+    const r = await fetchText(url);
+    const txt = r.body || '';
+    let parsed = null;
+    try { parsed = JSON.parse(txt); } catch (e) { parsed = null; }
+    if (parsed !== null) return json(res, 200, { ok: true, k: k, json: parsed });
+    return json(res, 200, { ok: true, k: k, text: txt.slice(0, 900000) });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: String(e && e.message || e) });
+  }
+}
+
+// 雷达瓦片：RainViewer 瓦片源，容器取图转 base64
+async function handleTile(req, res, q, body) {
+  const P = qmap(q, body);
+  const path = String(P.p || '');
+  if (!/^\/v2\/radar\/[0-9a-zA-Z]+\/256\/\d{1,2}\/\d{1,3}\/\d{1,3}\/\d{1,2}\/\d{1,2}_\d{1,2}\.png$/.test(path)) {
+    return json(res, 400, { ok: false, error: 'bad tile path' });
+  }
+  try {
+    const r = await fetchBin(TILE_BASE + path);
+    const ct = (r.headers && r.headers['content-type']) || '';
+    if (r.status !== 200 || !r.body || !r.body.length) return json(res, 502, { ok: false, error: 'tile upstream failed', status: r.status });
+    return json(res, 200, { ok: true, mime: ct || 'image/png', b64: r.body.toString('base64') });
+  } catch (e) {
+    return json(res, 502, { ok: false, error: String(e && e.message || e) });
+  }
+}
+
 async function handleSubscribe(req, res, body) {
   const { code, tmpl, city, nick } = body || {};
   if (!code || !tmpl) return json(res, 400, { ok: false, error: 'missing code/tmpl' });
@@ -451,6 +511,8 @@ const server = http.createServer(async (req, res) => {
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
     if (u.pathname === '/tts') return await handleTts(req, res, q, obj);
     if (u.pathname === '/sat') return await handleSat(req, res, q, obj);
+    if (u.pathname === '/d') { console.log('[flybird] /d k=' + (q.get('k') || obj.k || '-')); return await handleData(req, res, q, obj); }
+    if (u.pathname === '/tile') return await handleTile(req, res, q, obj);
     if (u.pathname === '/phone' && req.method === 'POST') return await handlePhone(req, res, obj);
     if (u.pathname === '/push') return await handlePush(req, res, q);
     return json(res, 404, { ok: false, error: 'not found' });
