@@ -656,10 +656,10 @@ function alarmText(it) {
 async function handlePush(req, res, q) {
   const key = q.get('key') || (req.headers['x-push-key'] || '');
   if (PUSH_KEY && key !== PUSH_KEY) return json(res, 403, { ok: false, error: 'forbidden' });
-  const all = await readList('subscribers.json');
-  if (!all.length) return json(res, 200, { ok: true, sent: 0, note: 'no subscribers' });
   const sample = q.get('sample') === '1';
   const alerts = sample ? [] : await alarmList();
+  const all = await readList('subscribers.json');
+  if (!all.length) return json(res, 200, { ok: true, sent: 0, note: 'no subscribers', alerts: alerts.length });
   const year = new Date().getFullYear();
   const tk = await accessToken();
   let sent = 0, failed = 0, skipped = 0;
