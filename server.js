@@ -675,6 +675,16 @@ async function handleSubscribe(req, res, body) {
   return json(res, 200, { ok: true, count: list.length });
 }
 
+// 取用户 openid：客户端登录 code 换 openid，供云数据库文档 _id 使用
+async function handleMe(req, res, body) {
+  const { code } = body || {};
+  if (!code) return json(res, 400, { ok: false, error: 'missing code' });
+  const s = await code2session(code);
+  const openid = (s && s.openid) || '';
+  if (!openid) return json(res, 400, { ok: false, error: 'code2session failed', detail: s });
+  return json(res, 200, { ok: true, openid });
+}
+
 async function handlePhone(req, res, body) {
   const { code, encryptedData, iv } = body || {};
   if (!code || !encryptedData || !iv) return json(res, 400, { ok: false, error: 'missing params' });
@@ -852,6 +862,7 @@ const server = http.createServer(async (req, res) => {
   try {
     if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID, secret: !!SECRET, storage: REDIS_HOST ? 'redis' : (TOS_AK ? 'tos' : 'file') });
     if (u.pathname === '/weather') { console.log('[flybird] ' + req.method + ' /weather r=' + (q.get('r') || obj.r || '-')); return await handleProxy(req, res, q, obj); }
+    if (u.pathname === '/me' && req.method === 'POST') return await handleMe(req, res, obj);
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
     if (u.pathname === '/tts') return await handleTts(req, res, q, obj);
     if (u.pathname === '/sat') return await handleSat(req, res, q, obj);
