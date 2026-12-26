@@ -6,7 +6,10 @@
 //   TMPL_ID      订阅消息模板 ID
 //   PUSH_KEY     手动触发推送的鉴权串（随便设一串长随机字符）
 //   DATA_DIR     数据落盘目录，默认 /tmp/flybird-data
-//   PUSH_HOUR    每天推送的小时（默认 7）
+//   MONTH_CAP    单用户每月最多推送条数（默认 8，模板上限 60）
+//   TOS_AK/TOS_SK 对象存储访问密钥（配置后订阅名单与预警去重记录持久化，发布不丢）
+//   TOS_BUCKET   对象存储桶名（默认 ttf1cd87706fb9525501-env-t3v47mwbac）
+//   REDIS_HOST/REDIS_PORT/REDIS_PASSWORD  如开通 Redis 组件则优先使用
 
 const http = require('http');
 const https = require('https');
@@ -21,6 +24,12 @@ const TMPL_ID = process.env.TMPL_ID || '';
 const PUSH_KEY = process.env.PUSH_KEY || '';
 const DATA_DIR = process.env.DATA_DIR || '/tmp/flybird-data';
 // 抖音云 Redis 组件（开通后由环境变量注入；未配置时自动退回本地文件存储）
+const MONTH_CAP = Number(process.env.MONTH_CAP || 8);
+const TOS_AK = process.env.TOS_AK || '';
+const TOS_SK = process.env.TOS_SK || '';
+const TOS_BUCKET = process.env.TOS_BUCKET || 'ttf1cd87706fb9525501-env-t3v47mwbac';
+const TOS_ENDPOINT = process.env.TOS_ENDPOINT || 'tos-cn-beijing.volces.com';
+const TOS_REGION = process.env.TOS_REGION || 'cn-beijing';
 const REDIS_HOST = process.env.REDIS_HOST || '';
 const REDIS_PORT = Number(process.env.REDIS_PORT || 6379);
 const REDIS_PASS = process.env.REDIS_PASS || '';
@@ -118,6 +127,81 @@ function fetchBin(url, timeout) {
 
 // ---------- 存储：抖音云 Redis（长期持久）+ 本地文件（兜底/缓存） ----------
 // 零依赖实现的极简 RESP 客户端，只用 GET / SET / DEL / AUTH / SELECT / PING
+function hmac(key, data) {
+  return crypto.createHmac('sha256', key).update(data).digest();
+}
+function sha256hex(data) {
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+function tosSign(method, objKey, body, contentType) {
+  const d = new Date();
+  const amz = d.toISOString().replace(/[-:]/g, '').replace(/\..*/, '') + 'Z';
+  const day = amz.slice(0, 8);
+  const host = TOS_ENDPOINT;
+  const path = '/' + objKey.split('/').map(encodeURIComponent).join('/');
+  const payloadHash = sha256hex(body || '');
+  const canonHeaders = 'host:' + host + '\n' + 'x-tos-content-sha256:' + payloadHash + '\n' + 'x-tos-date:' + amz + '\n';
+  const signed = 'host;x-tos-content-sha256;x-tos-date';
+  const canonReq = method + '\n' + path + '\n' + '' + '\n' + canonHeaders + '\n' + signed + '\n' + payloadHash;
+  const scope = day + '/' + TOS_REGION + '/tos/request';
+  const stringToSign = 'TOS4-HMAC-SHA256\n' + amz + '\n' + scope + '\n' + sha256hex(canonReq);
+  const kDate = hmac(TOS_SK, day);
+  const kRegion = hmac(kDate, TOS_REGION);
+  const kService = hmac(kRegion, 'tos');
+  const kSigning = hmac(kService, 'request');
+  const sig = crypto.createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+  const out = {
+    'host': host,
+    'x-tos-content-sha256': payloadHash,
+    'x-tos-date': amz,
+    'x-tos-signed-headers': signed,
+    'x-tos-credential': TOS_AK + '/' + scope,
+    'x-tos-algorithm': 'TOS4-HMAC-SHA256',
+    'x-tos-signature': sig
+  };
+  if (contentType) out['content-type'] = contentType;
+  return 'https://' + host + path;
+}
+function tosRequest(method, objKey, body, contentType) {
+  return new Promise((resolve, reject) => {
+    if (!TOS_AK || !TOS_SK) return reject(new Error('tos not configured'));
+    const headers = tosSign(method, objKey, body, contentType);
+    const url = new URL('https://' + TOS_ENDPOINT + '/' + objKey.split('/').map(encodeURIComponent).join('/'));
+    const req = https.request({
+      method: method,
+      hostname: url.hostname,
+      path: url.pathname,
+      headers: headers,
+      timeout: 6000
+    }, (r) => {
+      let b = '';
+      r.on('data', c => b += c);
+      r.on('end', () => resolve({ status: r.statusCode, body: b }));
+    });
+    req.on('timeout', () => { req.destroy(); reject(new Error('tos timeout')); });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+async function tosGet(name) {
+  if (!TOS_AK) return null;
+  try {
+    const r = await tosRequest('GET', 'flybird/' + name);
+    if (r.status === 200) return r.body;
+  } catch (e) { console.log('[flybird] tos get failed: ' + e.message); }
+  return null;
+}
+async function tosPut(name, text) {
+  if (!TOS_AK) return false;
+  try {
+    const body = Buffer.from(text, 'utf8');
+    const r = await tosRequest('PUT', 'flybird/' + name, body, 'application/json; charset=utf-8');
+    if (r.status >= 200 && r.status < 300) return true;
+    console.log('[flybird] tos put status ' + r.status + ' ' + String(r.body).slice(0, 120));
+  } catch (e) { console.log('[flybird] tos put failed: ' + e.message); }
+  return false;
+}
 function redisCmd(args, timeout) {
   return new Promise((resolve, reject) => {
     if (!REDIS_HOST) return reject(new Error('redis not configured'));
@@ -195,6 +279,14 @@ async function readList(name) {
   if (remote != null) {
     try { return JSON.parse(remote) || []; } catch (e) {}
   }
+  const tos = await tosGet(name);
+  if (tos) {
+    try {
+      const arr = JSON.parse(tos) || [];
+      if (arr.length) await redisSet('flybird:' + name, JSON.stringify(arr));
+      return arr;
+    } catch (e) {}
+  }
   const f = path.join(DATA_DIR, name);
   if (!fs.existsSync(f)) return [];
   let local = [];
@@ -206,6 +298,7 @@ async function readList(name) {
 async function writeList(name, list) {
   const body = JSON.stringify(list);
   await redisSet('flybird:' + name, body);
+  await tosPut(name, body);
   try {
     const f = path.join(DATA_DIR, name);
     fs.writeFileSync(f + '.tmp', body);
@@ -647,6 +740,21 @@ function matchAlarm(list, names) {
   return null;
 }
 
+function alarmData(it, level) {
+  const title = String((it && it.title) || '');
+  const pos = title.indexOf('发布');
+  const unit = pos > 0 ? title.slice(0, pos) : '中央气象台';
+  const body = pos > 0 ? title.slice(pos + 2) : title;
+  const clean = body.replace(/预警信号|预警/g, '');
+  const cat = clean.replace(/红色|橙色|黄色|蓝色/g, '').replace(/^信号/, '').trim();
+  return {
+    '预警类别': cat || '气象',
+    '预警级别': level || '橙色',
+    '预警内容': (title.length > 60 ? title.slice(0, 60) + '…' : title),
+    '发布时间': (it && it.issuetime) ? String(it.issuetime) : '',
+    '发布单位': unit || '中央气象台'
+  };
+}
 function alarmText(it) {
   const title = String((it && it.title) || '');
   const pos = title.indexOf('发布');
@@ -660,19 +768,19 @@ async function handlePush(req, res, q) {
   const alerts = sample ? [] : await alarmList();
   const all = await readList('subscribers.json');
   if (!all.length) return json(res, 200, { ok: true, sent: 0, note: 'no subscribers', alerts: alerts.length });
-  const year = new Date().getFullYear();
+  const ym = new Date().toISOString().slice(0, 7);
   const tk = await accessToken();
   let sent = 0, failed = 0, skipped = 0;
   const results = [];
   for (const s of all) {
     try {
-      if (s.yr !== year) { s.yr = year; s.cnt = 0; s.ids = []; }
-      s.cnt = s.cnt || 0;
+      if (s.mym !== ym) { s.mym = ym; s.mcnt = 0; }
+      s.mcnt = s.mcnt || 0;
       s.ids = s.ids || [];
       const hit = sample ? null : matchAlarm(alerts, [s.city, s.cnty]);
       if (!sample) {
-        if (!hit) { skipped++; continue; }                       // 无橙/红预警：不发，不耗配额
-        if (s.cnt >= 2) { skipped++; continue; }                  // 一年最多两条
+        if (!hit) { skipped++; continue; }                       // 无橙/红预警：不发
+        if (s.mcnt >= MONTH_CAP) { skipped++; continue; }         // 每月上限，远低于模板 60 条
         const aid = (hit.it && hit.it.alertid) || alarmText(hit.it);
         if (s.ids.indexOf(aid) >= 0) { skipped++; continue; }      // 同一条预警不重复
       }
@@ -686,29 +794,33 @@ async function handlePush(req, res, q) {
       const w = await getJson(OPEN_METEO + '?latitude=' + (s.lat || 0) + '&longitude=' + (s.lon || 0) +
         '&current=temperature_2m,relative_humidity_2m,weather_code&timezone=auto');
       const cur = (w && w.current) || {};
-      const data = {
-        weather: hit ? alarmText(hit.it).replace(/^.*?发布/, '') : weatherText(cur.weather_code),
-        temp: cur.temperature_2m != null ? Math.round(cur.temperature_2m) + '℃' : '—',
-        humid: cur.relative_humidity_2m != null ? Math.round(cur.relative_humidity_2m) + '%' : '—'
+      const data = hit ? alarmData(hit.it, hit.level) : {
+        '预警类别': '天气提醒',
+        '预警级别': '一般',
+        '预警内容': weatherText(cur.weather_code) + '，' +
+          (cur.temperature_2m != null ? Math.round(cur.temperature_2m) + '℃' : '—') + '，湿度' +
+          (cur.relative_humidity_2m != null ? Math.round(cur.relative_humidity_2m) + '%' : '—'),
+        '发布时间': new Date().toLocaleString('zh-CN', { hour12: false }),
+        '发布单位': '飞鸟天气'
       };
-      if (hit && data.weather.length > 20) data.weather = data.weather.slice(0, 20);
-      const r = await getJson(API_BASE + '/api/apps/v2/subscribe_notification/developer/v1/notify', {
+      const r = await getJson(API_BASE + '/api/apps/subscribe_notification/developer/v1/notify', {
         method: 'POST',
         headers: { 'content-type': 'application/json', 'X-Token': tk },
         body: JSON.stringify({
           app_id: APPID,
           access_token: tk,
           open_id: s.openid,
-          template_id: s.tmpl || TMPL_ID,
-          data
+          tpl_id: s.tmpl || TMPL_ID,
+          data,
+          page: 'pages/alert/alert'
         })
       });
       if (r && (r.err_no === 0 || r.err_no === '0')) {
         sent++;
         s.lastPush = Math.floor(Date.now() / 1000);
         if (hit) {
-          s.cnt = s.cnt + 1;
-          s.ids = s.ids.concat([(hit.it && hit.it.alertid) || alarmText(hit.it)]).slice(-10);
+          s.mcnt = s.mcnt + 1;
+          s.ids = s.ids.concat([(hit.it && hit.it.alertid) || alarmText(hit.it)]).slice(-20);
         }
       } else {
         failed++;
@@ -738,7 +850,7 @@ const server = http.createServer(async (req, res) => {
   try { obj = body ? JSON.parse(body) : {}; } catch (e) { obj = {}; }
 
   try {
-    if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID, secret: !!SECRET, storage: REDIS_HOST ? 'redis' : 'file' });
+    if (u.pathname === '/health') return json(res, 200, { ok: true, tmpl: !!TMPL_ID, appid: !!APPID, secret: !!SECRET, storage: REDIS_HOST ? 'redis' : (TOS_AK ? 'tos' : 'file') });
     if (u.pathname === '/weather') { console.log('[flybird] ' + req.method + ' /weather r=' + (q.get('r') || obj.r || '-')); return await handleProxy(req, res, q, obj); }
     if (u.pathname === '/subscribe' && req.method === 'POST') return await handleSubscribe(req, res, obj);
     if (u.pathname === '/tts') return await handleTts(req, res, q, obj);
