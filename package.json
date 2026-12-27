@@ -4,6 +4,13 @@
   "private": true,
   "description": "飞鸟天气 · 抖音云后端（天气中转/订阅推送/手机号解密）",
   "main": "server.js",
-  "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=18" }
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "sharp": "^0.33.5"
+  }
 }
