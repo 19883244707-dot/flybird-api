@@ -41,6 +41,8 @@ const OPEN_METEO = 'https://api.open-meteo.com/v1/forecast';
 const AIR = 'https://air-quality-api.open-meteo.com/v1/air-quality';
 const GEO = 'https://geocoding-api.open-meteo.com/v1/search';
 const NSMC_IR = 'https://img.nsmc.org.cn/CLOUDIMAGE/FY2H/NOM/FY2H_ETV_NOM.jpg';
+// 国家卫星气象中心会按 IP 频率限流（偶发 418），红外图做「成功即缓存 + 多源兜底」
+const SAT_IR_CACHE = { at: 0, b64: '', mime: 'image/jpeg' };
 const NICT = 'https://himawari8.nict.go.jp/img/D531106/1d/550/';
 const NICT_LATEST = 'https://himawari8.nict.go.jp/img/D531106/latest.json';
 // 统一数据代理白名单：小程序所有数据请求都经此转发，客户端不再直连任何第三方
@@ -101,14 +103,14 @@ async function getJson(url, opts) {
 }
 
 // 取二进制（语音合成 mp3 等），不按文本拼接
-function fetchBin(url, timeout) {
+function fetchBin(url, timeout, extra) {
   return new Promise((resolve, reject) => {
     const req = https.request(url, {
       method: 'GET',
-      headers: {
+      headers: Object.assign({
         'user-agent': 'Mozilla/5.0 (Linux; Android 12) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36',
         'accept': '*/*'
-      },
+      }, extra || {}),
       timeout: timeout || 12000
     }, (r) => {
       const chunks = [];
@@ -574,19 +576,62 @@ async function handleSat(req, res, q, body) {
       }
       return json(res, 200, { ok: true, frames: frames });
     }
-    const url = k === 'hw'
-      ? NICT + String(P.f || '')
-      : NSMC_IR;
-    if (k === 'hw' && !/^\d{4}\/\d{2}\/\d{2}\/\d{6}_0_0\.png$/.test(String(P.f || ''))) {
-      return json(res, 400, { ok: false, error: 'bad frame name' });
+    if (k === 'hw') {
+      if (!/^\d{4}\/\d{2}\/\d{2}\/\d{6}_0_0\.png$/.test(String(P.f || ''))) {
+        return json(res, 400, { ok: false, error: 'bad frame name' });
+      }
+      for (let i = 0; i < 2; i++) {
+        const r = await fetchBin(NICT + String(P.f || ''));
+        const ct = (r.headers && r.headers['content-type']) || '';
+        if (r.status === 200 && r.body && r.body.length && ct.indexOf('image') >= 0 && r.body.length <= 700 * 1024) {
+          return json(res, 200, { ok: true, mime: ct.split(';')[0], b64: r.body.toString('base64') });
+        }
+      }
+      return json(res, 502, { ok: false, error: 'frame upstream failed' });
     }
-    const r = await fetchBin(url);
-    const ct = (r.headers && r.headers['content-type']) || '';
-    if (r.status !== 200 || !r.body || !r.body.length || ct.indexOf('image') < 0) {
-      return json(res, 502, { ok: false, error: 'sat upstream failed', status: r.status, ct: ct.slice(0, 40) });
+
+    // 红外整图：NSMC 主源（带 Referer 更接近正常访问）→ 重试 → 缓存兜底 → 向日葵真彩兜底
+    const NSMC_HEAD = { referer: 'https://www.nsmc.org.cn/nsmc/cn/satellite/weather.html', accept: 'image/*,*/*' };
+    let lastStatus = 0;
+    for (let i = 0; i < 3; i++) {
+      try {
+        const r = await fetchBin(NSMC_IR, 12000, NSMC_HEAD);
+        lastStatus = r.status;
+        const ct = (r.headers && r.headers['content-type']) || '';
+        if (r.status === 200 && r.body && r.body.length > 3000 && ct.indexOf('image') >= 0 &&
+            r.body.length <= 700 * 1024) {
+          const mime = ct.split(';')[0];
+          SAT_IR_CACHE.at = Date.now();
+          SAT_IR_CACHE.b64 = r.body.toString('base64');
+          SAT_IR_CACHE.mime = mime;
+          return json(res, 200, { ok: true, mime: mime, b64: SAT_IR_CACHE.b64, source: 'nsmc' });
+        }
+      } catch (e) { lastStatus = lastStatus || 599 }
+      await new Promise((ok) => setTimeout(ok, 400 * (i + 1)));
     }
-    if (r.body.length > 700 * 1024) return json(res, 502, { ok: false, error: 'sat too large', size: r.body.length });
-    return json(res, 200, { ok: true, mime: ct.split(';')[0], b64: r.body.toString('base64') });
+    if (SAT_IR_CACHE.b64 && Date.now() - SAT_IR_CACHE.at < 12 * 3600 * 1000) {
+      return json(res, 200, {
+        ok: true, mime: SAT_IR_CACHE.mime, b64: SAT_IR_CACHE.b64,
+        stale: true, ageMin: Math.round((Date.now() - SAT_IR_CACHE.at) / 60000)
+      });
+    }
+    // 最后兜底：向日葵 9 号最新真彩（红外源被限流时至少不空白）
+    try {
+      const latest = await getJson(NICT_LATEST);
+      const raw = typeof latest === 'string' ? JSON.parse(latest) : latest;
+      const t = new Date(String(raw.date).replace(' ', 'T') + 'Z');
+      const f = t.getUTCFullYear() + '/' + p2s(t.getUTCMonth() + 1) + '/' + p2s(t.getUTCDate()) +
+        '/' + p2s(t.getUTCHours()) + p2s(t.getUTCMinutes()) + '00_0_0.png';
+      const r2 = await fetchBin(NICT + f);
+      const ct2 = (r2.headers && r2.headers['content-type']) || '';
+      if (r2.status === 200 && r2.body && r2.body.length && ct2.indexOf('image') >= 0) {
+        return json(res, 200, {
+          ok: true, mime: ct2.split(';')[0], b64: r2.body.toString('base64'),
+          mode: 'trc', fallback: true
+        });
+      }
+    } catch (e) { /* ignore */ }
+    return json(res, 502, { ok: false, error: 'sat upstream failed', status: lastStatus });
   } catch (e) {
     return json(res, 502, { ok: false, error: String(e && e.message || e) });
   }
