@@ -43,6 +43,25 @@ const GEO = 'https://geocoding-api.open-meteo.com/v1/search';
 const NSMC_IR = 'https://img.nsmc.org.cn/CLOUDIMAGE/FY2H/NOM/FY2H_ETV_NOM.jpg';
 // 国家卫星气象中心会按 IP 频率限流（偶发 418），红外图做「成功即缓存 + 多源兜底」
 const SAT_IR_CACHE = { at: 0, b64: '', mime: 'image/jpeg' };
+
+// 云图必须压到 100KB 级再回给小程序：callContainer 响应包上限 1MB，原图 base64 会顶到边界
+let SHARP = null;
+function getSharp() {
+  if (SHARP !== null) return SHARP;
+  try { SHARP = require('sharp'); } catch (e) { SHARP = false; }
+  return SHARP;
+}
+
+async function shrinkImg(buf, size, q) {
+  const sh = getSharp();
+  if (!sh) return { body: buf, mime: 'image/jpeg' };
+  try {
+    const out = await sh(buf).resize(size, size, { fit: 'inside', withoutEnlargement: true }).jpeg({ quality: q }).toBuffer();
+    return { body: out, mime: 'image/jpeg' };
+  } catch (e) {
+    return { body: buf, mime: 'image/jpeg' };
+  }
+}
 const NICT = 'https://himawari8.nict.go.jp/img/D531106/1d/550/';
 const NICT_LATEST = 'https://himawari8.nict.go.jp/img/D531106/latest.json';
 // 统一数据代理白名单：小程序所有数据请求都经此转发，客户端不再直连任何第三方
@@ -583,8 +602,12 @@ async function handleSat(req, res, q, body) {
       for (let i = 0; i < 2; i++) {
         const r = await fetchBin(NICT + String(P.f || ''));
         const ct = (r.headers && r.headers['content-type']) || '';
-        if (r.status === 200 && r.body && r.body.length && ct.indexOf('image') >= 0 && r.body.length <= 700 * 1024) {
-          return json(res, 200, { ok: true, mime: ct.split(';')[0], b64: r.body.toString('base64') });
+        if (r.status === 200 && r.body && r.body.length && ct.indexOf('image') >= 0 && r.body.length <= 900 * 1024) {
+          const sm = await shrinkImg(r.body, 640, 78);
+          return json(res, 200, {
+            ok: true, mime: sm.mime, b64: sm.body.toString('base64'),
+            kb: Math.round(sm.body.length / 1024)
+          });
         }
       }
       return json(res, 502, { ok: false, error: 'frame upstream failed' });
@@ -599,12 +622,15 @@ async function handleSat(req, res, q, body) {
         lastStatus = r.status;
         const ct = (r.headers && r.headers['content-type']) || '';
         if (r.status === 200 && r.body && r.body.length > 3000 && ct.indexOf('image') >= 0 &&
-            r.body.length <= 700 * 1024) {
-          const mime = ct.split(';')[0];
+            r.body.length <= 900 * 1024) {
+          const sm = await shrinkImg(r.body, 720, 72);
           SAT_IR_CACHE.at = Date.now();
-          SAT_IR_CACHE.b64 = r.body.toString('base64');
-          SAT_IR_CACHE.mime = mime;
-          return json(res, 200, { ok: true, mime: mime, b64: SAT_IR_CACHE.b64, source: 'nsmc' });
+          SAT_IR_CACHE.b64 = sm.body.toString('base64');
+          SAT_IR_CACHE.mime = sm.mime;
+          return json(res, 200, {
+            ok: true, mime: sm.mime, b64: SAT_IR_CACHE.b64,
+            source: 'nsmc', kb: Math.round(sm.body.length / 1024)
+          });
         }
       } catch (e) { lastStatus = lastStatus || 599 }
       await new Promise((ok) => setTimeout(ok, 400 * (i + 1)));
@@ -625,9 +651,10 @@ async function handleSat(req, res, q, body) {
       const r2 = await fetchBin(NICT + f);
       const ct2 = (r2.headers && r2.headers['content-type']) || '';
       if (r2.status === 200 && r2.body && r2.body.length && ct2.indexOf('image') >= 0) {
+        const sm = await shrinkImg(r2.body, 640, 78);
         return json(res, 200, {
-          ok: true, mime: ct2.split(';')[0], b64: r2.body.toString('base64'),
-          mode: 'trc', fallback: true
+          ok: true, mime: sm.mime, b64: sm.body.toString('base64'),
+          mode: 'trc', fallback: true, kb: Math.round(sm.body.length / 1024)
         });
       }
     } catch (e) { /* ignore */ }
